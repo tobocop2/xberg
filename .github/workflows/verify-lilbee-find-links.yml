@@ -1,0 +1,108 @@
+name: Verify Lilbee Find Links
+
+# Proves that a lilbee pyproject.toml can take xberg from this fork's release
+# v1.5.5+lilbee, or from PyPI, by adding or deleting a few lines. Three forms are
+# checked: upstream only, the fork for every platform (find-links), and the fork
+# for macOS only (a flat index with a marker-scoped source). The projects are
+# written to a temporary folder; no repository file changes.
+# Dispatch only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pypi_floor:
+        description: Lower bound for the PyPI leg (PyPI holds no 1.5.5 yet)
+        type: string
+        default: "1.5.4"
+
+permissions:
+  contents: read
+
+env:
+  FORK_URL: https://github.com/tobocop2/xberg/releases/expanded_assets/v1.5.5%2Blilbee
+  FORK_VERSION: 1.5.5+lilbee
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel, macos-15, windows-2022]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        run: python -m pip install --quiet uv && uv --version
+
+      - name: Record the PyPI answer for the 1.5.5 pin
+        run: |
+          mkdir plain && cd plain
+          printf '[project]\nname = "probe"\nversion = "0"\nrequires-python = ">=3.10"\ndependencies = ["xberg>=1.5.5"]\n' > pyproject.toml
+          if uv lock; then echo "RECORD upstream xberg>=1.5.5 resolves"; else echo "RECORD upstream xberg>=1.5.5 fails: no 1.5.5 on PyPI"; fi
+
+      - name: Form 1, upstream only
+        run: |
+          mkdir form1 && cd form1
+          printf '[project]\nname = "probe"\nversion = "0"\nrequires-python = ">=3.10"\ndependencies = ["xberg>=${{ inputs.pypi_floor }}"]\n' > pyproject.toml
+          uv lock
+          uv sync
+          uv pip list | grep -i '^xberg '
+          grep -A1 '^name = "xberg"' uv.lock | head -2
+
+      - name: Form 2, fork for every platform (find-links)
+        run: |
+          mkdir form2 && cd form2
+          cat > pyproject.toml <<EOF
+          [project]
+          name = "probe"
+          version = "0"
+          requires-python = ">=3.10"
+          dependencies = ["xberg>=1.5.5"]
+
+          [tool.uv]
+          find-links = ["${FORK_URL}"]
+          EOF
+          cat pyproject.toml
+          uv lock
+          uv sync
+          uv pip list | grep -i '^xberg '
+          grep -A1 '^name = "xberg"' uv.lock | head -2
+
+      - name: Form 2, direct install
+        run: |
+          uv venv direct
+          source direct/bin/activate 2>/dev/null || source direct/Scripts/activate
+          uv pip install --find-links "${FORK_URL}" "xberg==${FORK_VERSION}"
+          python -c "import importlib.metadata as m; v=m.version('xberg'); print('METADATA Version', v); assert v == '${FORK_VERSION}'"
+
+      - name: Form 3, fork for macOS only (marker-scoped flat index)
+        run: |
+          mkdir form3 && cd form3
+          cat > pyproject.toml <<EOF
+          [project]
+          name = "probe"
+          version = "0"
+          requires-python = ">=3.10"
+          dependencies = ["xberg>=${{ inputs.pypi_floor }}"]
+
+          [[tool.uv.index]]
+          name = "xberg-fork"
+          url = "${FORK_URL}"
+          format = "flat"
+          explicit = true
+
+          [tool.uv.sources]
+          xberg = { index = "xberg-fork", marker = "sys_platform == 'darwin'" }
+          EOF
+          cat pyproject.toml
+          uv lock
+          uv sync
+          uv pip list | grep -i '^xberg '
+          grep -A1 '^name = "xberg"' uv.lock | head -12
