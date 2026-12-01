@@ -1,9 +1,16 @@
 name: Lilbee Wheels
 
-# GitHub dispatches a workflow only when its file exists on the default branch.
-# This file registers the wheel workflow of the lilbee-main branch. Run it with
-# --ref lilbee-main: that branch carries the real build. Dispatched on this
-# branch it builds nothing.
+# Builds the xberg Python wheel set of upstream's publish.yaml (manylinux 2_28
+# x86_64 and aarch64, musllinux 1_2 x86_64 and aarch64, Windows amd64, macOS
+# arm64 and x86_64), versioned <upstream>+lilbee, and attaches it to a release
+# of this fork. The legs are copied from publish.yaml at v1.5.5. The lilbee
+# changes are: dispatch-only trigger, the +lilbee version stamp, a macOS 11.0
+# deployment target checked with otool on every slice, macOS 15 runners, no
+# Homebrew system dependencies on Intel macOS, and the release job. Dispatch
+# only: the wheels build on demand, when lilbee needs a version that PyPI does
+# not carry. The wheels are abi3, so one wheel serves every CPython from 3.10.
+# Upstream builds no sdist for a fork release (it needs the version on
+# crates.io), so none is built here.
 
 on:
   workflow_dispatch:
@@ -20,8 +27,375 @@ on:
 permissions:
   contents: read
 
+env:
+  GLIBC_FLOOR: "2.28"
+
 jobs:
-  registered:
-    runs-on: ubuntu-latest
+  python-wheels:
+    name: Build Python wheels (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ~keep Runtime staging requires the reviewed Visual Studio 2022 redistributable.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-2022, macos-15, macos-15-intel]
     steps:
-      - run: echo "This branch builds no lilbee wheels. Dispatch with --ref lilbee-main."
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+          submodules: false
+      - name: Install system dependencies
+        if: matrix.os != 'macos-15-intel'
+        uses: ./.github/actions/install-system-deps
+
+      # Homebrew builds no bottles for Intel macOS, so the shared action would compile php,
+      # boost and tesseract from source for hours. The wheel builds tesseract from its own
+      # crate and needs only cmake and pkg-config from the runner image.
+      - name: Check build tools (macOS Intel)
+        if: matrix.os == 'macos-15-intel'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tool in cmake pkg-config; do
+            command -v "$tool" >/dev/null || { echo "::error::$tool is missing from the runner image"; exit 1; }
+            "$tool" --version | head -n 1
+          done
+
+      - name: Stamp the +lilbee version
+        shell: bash
+        run: python3 .github/scripts/lilbee_version.py
+
+      # Retries of older source tags must stage ONNX Runtime with this workflow revision's
+      # action, stager and pins: the release checkout can predate them. ~keep
+      - name: Checkout ONNX Runtime setup from the workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ort-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/actions/setup-onnx-runtime/
+            scripts/ci/actions/setup-onnx-runtime/
+
+      # pyke's default download strategy links a Windows ORT build that always
+      # imports DirectML.dll (ort-sys's static_link_prerequisites is
+      # unconditional on windows targets), which this repo never ships and
+      # which no arm of ort_discovery.rs ever selects -- so `import xberg`
+      # fails on a clean Windows host before any Rust code runs
+      # (xberg-io/xberg#1456). This step forces ORT_STRATEGY=system (the same
+      # strategy every other Windows leg in this workflow already uses),
+      # which hits an early return in ort-sys before static_link_prerequisites
+      # runs, so the DirectML import is never introduced in the first place.
+      - name: Setup ONNX Runtime (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.ort-tools/.github/actions/setup-onnx-runtime
+        with:
+          ort-version: "1.32.0"
+          dest-dir: crates/xberg-py
+
+      - name: Build wheels
+        uses: xberg-io/actions/build-python-wheels@v1
+        with:
+          python-version: "3.13"
+          package-dir: packages/python
+          cibw-build: "cp311-*"
+          upload-artifact: "false"
+          build-libheif: "true"
+          manylinux-x86_64-image: "manylinux_2_28"
+          manylinux-aarch64-image: "manylinux_2_28"
+          cibw-before-build-linux: |
+            set -euo pipefail
+            if [ "$(uname -m)" = aarch64 ]; then
+              if [ "${CARGO_PROFILE_RELEASE_LTO:-}" != thin ]; then
+                echo "ARM64 manylinux build requires CARGO_PROFILE_RELEASE_LTO=thin" >&2
+                exit 1
+              fi
+              printf 'ARM64 manylinux Cargo release LTO: %s\n' "$CARGO_PROFILE_RELEASE_LTO"
+            fi
+            pip install maturin uv
+            source ~/.cargo/env
+            # Prevent GCC 14+ from emitting C23-versioned glibc symbols (__isoc23_strtoll etc.)
+            # that require glibc ≥ 2.38. Fixes #588: ensures wheels work on Debian 12 (glibc 2.36),
+            # Ubuntu 22.04 LTS (2.35), and RHEL 8 (2.28).
+            export CFLAGS="-std=gnu11"
+            export CXXFLAGS="-std=gnu++17"
+            export CPPFLAGS="-std=gnu11"
+            export CMAKE_C_FLAGS="${CFLAGS}"
+            export CMAKE_CXX_FLAGS="${CXXFLAGS}"
+            export CC="gcc ${CFLAGS}"
+            export CXX="g++ ${CXXFLAGS}"
+            # Link Microsoft's glibc-clean ONNX Runtime, not the pyke prebuilt; auditwheel bundles it (#1284).
+            ort_version=1.32.0
+            case "$(uname -m)" in aarch64 | arm64) ort_rid=linux-arm64 ;; *) ort_rid=linux-x64 ;; esac
+            ort_integrity="{project}/.ort-tools/scripts/ci/actions/setup-onnx-runtime"
+            ort_tmp=$(mktemp -d)
+            trap 'rm -rf -- "$ort_tmp"' EXIT
+            RUNNER_TEMP="$ort_tmp" bash "$ort_integrity/stage-runtime.sh" "$ort_version" "$ort_rid" /opt/msort "$ort_integrity/checksums.sha256"
+          cibw-environment: >-
+            MATURIN_BUILD_ARGS="--compatibility manylinux_2_28"
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=gcc
+            CC_x86_64_unknown_linux_gnu=gcc CC_aarch64_unknown_linux_gnu=gcc CXX_x86_64_unknown_linux_gnu=g++ CXX_aarch64_unknown_linux_gnu=g++
+            ORT_STRATEGY=system ORT_LIB_LOCATION=/opt/msort/lib ORT_SKIP_DOWNLOAD=1 ORT_PREFER_DYNAMIC_LINK=1 LD_LIBRARY_PATH=/opt/msort/lib
+            ${{ matrix.os == 'ubuntu-24.04-arm' && 'CARGO_PROFILE_RELEASE_LTO=thin' || '' }}
+          # The deployment target is the wheel's macOS floor, 11.0: the fork serves macOS
+          # versions that upstream's 15.0 floor excludes. delocate bundles the libheif closure, so the hook builds it
+          # from source at the target and PKG_CONFIG_PATH links the wheel against it
+          # instead of Homebrew's runner-OS bottles (#1243). ~keep
+          cibw-before-build-macos: bash {project}/scripts/ci/build-macos-heif-deps.sh
+          cibw-environment-macos: 'MATURIN_BUILD_ARGS="" CARGO_BUILD_LOCKED=true MACOSX_DEPLOYMENT_TARGET=11.0 PKG_CONFIG_PATH=/tmp/xberg-heif/lib/pkgconfig'
+          cibw-before-build-windows: "rustup install 1.100.0-x86_64-pc-windows-msvc --profile minimal --component rust-src --component rustfmt --component clippy && rustup target add x86_64-pc-windows-msvc --toolchain 1.100.0-x86_64-pc-windows-msvc && pip install maturin uv && set PATH=%USERPROFILE%\\.cargo\\bin;%PATH%"
+          cibw-environment-windows: 'MATURIN_BUILD_ARGS="--target x86_64-pc-windows-msvc" RUSTUP_TOOLCHAIN="1.100.0-x86_64-pc-windows-msvc" RUSTC_WRAPPER='
+
+      - name: Vendor ONNX Runtime into wheel
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # auditwheel's default repair only bundles libs it can resolve via ldd
+          # at repair time; it has been observed to drop libonnxruntime.so here
+          # (#1284 follow-up). Vendor explicitly, same as every other native
+          # target in this workflow, instead of depending on auditwheel alone.
+          for w in wheelhouse/*.whl; do bash scripts/ci/vendor-native-closure.sh "$w"; done
+
+      - name: Test Windows wheel closure contracts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: mise run python:wheel:closure:test
+
+      - name: Vendor ONNX Runtime into wheel (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # System-strategy dynamic linking (switched above) no longer bakes ORT
+          # into the .pyd the way the pyke static-link strategy did, so it must
+          # be vendored explicitly -- same rationale as the Linux step above.
+          Get-ChildItem -Path wheelhouse -Filter "*.whl" | ForEach-Object {
+            & "${{ github.workspace }}\scripts\ci\vendor-windows-wheel-closure.ps1" -Wheel $_.FullName -DllSourceDir "$env:ORT_LIB_LOCATION" -NativeGlob "*.pyd"
+            if ($LASTEXITCODE -ne 0) { throw "vendor-windows-wheel-closure failed for $($_.FullName)" }
+          }
+
+      - name: Verify wheel-local PE dependency closure (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path wheelhouse -Filter "*.whl" | ForEach-Object {
+            & "${{ github.workspace }}\scripts\ci\verify-windows-dll-closure.ps1" -Artifact $_.FullName -NativeGlob "*.pyd"
+            if ($LASTEXITCODE -ne 0) { throw "verify-windows-dll-closure failed for $($_.FullName)" }
+          }
+
+      - name: Verify wheel glibc floor + bundled ONNX Runtime
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for w in wheelhouse/*.whl; do bash scripts/ci/verify-glibc-floor.sh "$w" "$GLIBC_FLOOR"; done
+
+      - name: Check the macOS floor of every slice
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash .github/scripts/check_minos.sh 11.0 wheelhouse/*.whl
+
+      # The checks above only prove a file exists (or, for Linux/Windows,
+      # inspect symbols/imports statically) -- none of them ever import or
+      # run the wheel. This installs it into a real venv on this same runner
+      # (matching glibc/macOS/Windows -- the family it was actually built
+      # for, unlike the musl leg which needs a separate Alpine container) and
+      # runs a real extraction against a known fixture, asserting the exact
+      # expected text comes back. See scripts/ci/smoke_test_python_wheel.py
+      # for why import-only is not enough. No continue-on-error: a broken
+      # wheel must fail this job, not merely warn.
+      - name: Smoke-test wheel (real extraction, not just import)
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel="$(find wheelhouse -name '*.whl' | head -n1)"
+          python="python3"
+          venv_python="smoke-venv/bin/python"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            python="python"
+            venv_python="smoke-venv/Scripts/python.exe"
+          fi
+          "$python" -m venv smoke-venv
+          "$venv_python" -m pip install --no-cache-dir --quiet "$wheel"
+          "$venv_python" scripts/ci/smoke_test_python_wheel.py \
+            scripts/ci/fixtures/musl-python-smoke.pdf "XBERG MUSL SMOKE 490"
+
+      # The wheel bundles the libheif/libde265/libaom closure and links libwpd; PEP 639 puts
+      # license files under .dist-info/licenses, which is also where the shared verifier
+      # expects them. `inject` rewrites METADATA, RECORD and the notice files; the shared
+      # verify-package-contents action then re-reads the final bytes. ~keep
+      - name: Inject canonical notices (wheel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(wheelhouse/*.whl)
+          [ "${#archives[@]}" -eq 1 ] || {
+            echo "::error::expected exactly one wheel in wheelhouse, found ${#archives[@]}"; exit 1;
+          }
+          python="${{ runner.os == 'Windows' && 'python' || 'python3' }}"
+          "$python" scripts/ci/package-notices.py inject --format wheel --expected-count 1 "${archives[@]}"
+
+      # The shared verifier runs `python3`; Windows only guarantees `python` on PATH.
+      - name: Expose python3 for the shared verifier (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/python3-shim"
+          printf '#!/usr/bin/env bash\nexec python "$@"\n' > "$RUNNER_TEMP/python3-shim/python3"
+          chmod +x "$RUNNER_TEMP/python3-shim/python3"
+          echo "$RUNNER_TEMP/python3-shim" >> "$GITHUB_PATH"
+
+      - name: Verify wheel notice bytes
+        uses: xberg-io/actions/verify-package-contents@v1
+        with:
+          language: python
+          artifact-path: wheelhouse
+          artifact-format: wheel
+          expected-artifact-count: "1"
+          required-notice-files: |
+            LICENSE
+            THIRD_PARTY_LICENSES.md
+          canonical-root: .
+          strict: "false"
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: lilbee-wheel-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          retention-days: 14
+
+  python-wheels-musl:
+    name: Build Python wheels (musl-${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, arch: aarch64, target: aarch64-unknown-linux-musl }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      # `.dockerignore` excludes `**/.git/`, so build.rs cannot derive XBERG_BUILD_ID inside the
+      # container and falls back to `""`, collapsing every artifact built at one crate version into
+      # a single OCR cache key space (#1845). Asserted non-empty here because an empty
+      # `--build-arg` is indistinguishable from the bug it fixes.
+      - name: Stamp the +lilbee version
+        run: python3 .github/scripts/lilbee_version.py
+
+      - name: Resolve build id
+        id: build_id
+        run: |
+          set -euo pipefail
+          id=$(git rev-parse HEAD)
+          [ -n "$id" ] || { echo "::error::git rev-parse HEAD produced an empty build id"; exit 1; }
+          echo "value=$id" >> "$GITHUB_OUTPUT"
+
+      # The v1.4.0 aarch64 leg died with exit 143 ("runner received a shutdown signal") after
+      # 1h38m in the fat-LTO compile, where v1.3.9 finished in 55 min. Thin LTO bounds the
+      # single-module memory peak, like the other ARM64 legs; x86_64 keeps fat LTO. ~keep
+      - name: Build Python wheel via Alpine Docker
+        run: |
+          docker build -f docker/Dockerfile.musl-python \
+            --build-arg XBERG_BUILD_ID=${{ steps.build_id.outputs.value }} \
+            --build-arg TARGET=${{ matrix.target }} \
+            --build-arg CARGO_PROFILE_RELEASE_LTO=${{ matrix.arch == 'aarch64' && 'thin' || 'fat' }} \
+            --output type=local,dest=./build-output .
+
+      - name: Verify musl wheel produced
+        run: |
+          test -n "$(find build-output -name '*.whl')" || {
+            echo "::error::no wheel produced by musl build for ${{ matrix.target }}"; exit 1; }
+
+      # Closes xberg-io/xberg#490: the wheel-existence check above only proves a
+      # file was produced, never that it installs and extracts correctly on the
+      # musl libc family it was cross-compiled for. This installs it into a real
+      # Alpine container and runs an actual extraction against a known fixture,
+      # asserting the exact expected text comes back. No continue-on-error: a
+      # broken wheel must fail this job, not merely warn.
+      - name: Smoke-test musl wheel (real extraction, not just import)
+        run: |
+          wheel="$(find build-output -name '*.whl' | head -n1)"
+          bash scripts/ci/smoke-test-musl-python-wheel.sh "$wheel"
+
+      - name: Inject canonical notices (wheel)
+        run: |
+          set -euo pipefail
+          # The local buildx exporter writes build-output as root; the injection rewrites the
+          # wheel in place, so hand the tree to the runner first.
+          sudo chown -R "$(id -u):$(id -g)" build-output
+          shopt -s nullglob
+          archives=(build-output/*.whl)
+          [ "${#archives[@]}" -eq 1 ] || {
+            echo "::error::expected exactly one musl wheel, found ${#archives[@]}"; exit 1;
+          }
+          python3 scripts/ci/package-notices.py inject --format wheel --expected-count 1 "${archives[@]}"
+
+      - name: Verify musl wheel notice bytes
+        uses: xberg-io/actions/verify-package-contents@v1
+        with:
+          language: python
+          artifact-path: build-output
+          artifact-format: wheel
+          expected-artifact-count: "1"
+          required-notice-files: |
+            LICENSE
+            THIRD_PARTY_LICENSES.md
+          canonical-root: .
+          strict: "false"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lilbee-wheel-musl-${{ matrix.arch }}
+          path: build-output/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: release
+    needs: [python-wheels, python-wheels-musl]
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The release tag points at a commit that changes workflow files, which the
+      # Actions token cannot tag. The deploy key creates the tag.
+      - uses: actions/checkout@v7
+        with:
+          ssh-key: ${{ secrets.SYNC_SSH_KEY }}
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: lilbee-wheel-*
+          merge-multiple: true
+          path: wheelhouse
+
+      - name: Create or update the fork release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          count="$(ls wheelhouse/*.whl | wc -l)"
+          [ "$count" -eq 7 ] || { echo "::error::expected 7 wheels, found $count"; exit 1; }
+          sha256sum wheelhouse/*.whl
+          wheel="$(ls wheelhouse/*.whl | head -n 1)"
+          version="$(basename "$wheel" | cut -d- -f2)"
+          tag="${RELEASE_TAG:-v${version}}"
+          if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            git tag "$tag"
+            git push origin "$tag"
+            flags=()
+            [ -z "${RELEASE_TAG}" ] || flags+=(--prerelease)
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag \
+              "${flags[@]}" --title "$tag" \
+              --notes "xberg wheels (manylinux, musllinux, Windows, macOS 11 and later), built from the ${GITHUB_REF_NAME} branch."
+          fi
+          gh release upload "$tag" wheelhouse/*.whl -R "$GITHUB_REPOSITORY" --clobber
