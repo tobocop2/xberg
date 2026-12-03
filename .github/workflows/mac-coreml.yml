@@ -1,0 +1,50 @@
+name: mac-coreml
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: xberg-io/xberg ref to build
+        default: aad5d7edf7a89afba83fc2317cbe221d1b6dc40a
+      mode:
+        description: base or head
+        default: base
+      probe_only:
+        description: run only the per-model Core ML probe
+        default: "false"
+  push:
+    paths: ["acceptance/register-marker"]
+
+jobs:
+  probe:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv /tmp/pv && /tmp/pv/bin/pip -q install onnxruntime numpy
+      - run: mkdir -p /tmp/models && /tmp/pv/bin/python acceptance/probe_ort.py /tmp/models
+
+  accept:
+    if: github.event_name == 'workflow_dispatch' && inputs.probe_only != 'true'
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: harness }
+      - uses: actions/checkout@v4
+        with: { repository: xberg-io/xberg, ref: "${{ inputs.ref }}", path: src }
+      - name: Build the CLI
+        working-directory: src
+        run: |
+          rustup show
+          cargo build --release -p xberg-cli --no-default-features \
+            --features "formats-no-heic,analysis,core-cli,paddle-ocr,formula-recognition,ort-bundled"
+          test -x target/release/xberg && md5 target/release/xberg
+      - name: Generate inputs
+        run: |
+          python3 -m venv /tmp/gv && /tmp/gv/bin/pip -q install matplotlib
+          mkdir -p /tmp/pdfs /tmp/work
+          /tmp/gv/bin/python harness/acceptance/gen_formula_pdfs.py /tmp/pdfs
+          for f in /tmp/pdfs/*.pdf; do test -s "$f" && echo "$f $(wc -c < "$f")"; done
+      - name: Acceptance rows
+        run: python3 harness/acceptance/accept.py src/target/release/xberg /tmp/pdfs /tmp/work "${{ inputs.mode }}"
